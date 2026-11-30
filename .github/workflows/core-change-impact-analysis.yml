@@ -1,22 +1,13 @@
-name: Core Change Impact Analysis
+name: Core Change Impact Analysis (fork test)
 
-# Checks whether a merge into `develop` affects the plugins, by running the checks
-# kept in each plugin repository. On success, merges `develop` into `dev` and
-# notifies the plugin repositories.
-#
-# Plugins and flags are set in .github/core-change-impact-config.json:
-#   plugins         repositories to check, one entry per plugin
-#   create_issues   open issues when a check fails, close them when checks pass again
-#   auto_merge_dev  merge `develop` into `dev` when all checks pass (false: no merge, no events)
-#   notify_plugins  send an event to the plugin repositories after `dev` is updated
-# A flag that is missing counts as false.
-# Each plugin repository provides `.github/core-impact-check.sh`. It runs with the core
-# checkout path in CORE_DIR and fails when the core change affects the plugin.
-#
+# TEMPORARY copy for testing in a fork. Do not use it in the organisation repository.
+# It is the real workflow with these differences:
+#   - it runs in the `care_fe` of whoever owns the fork, and the plugins in the
+#     configuration must belong to the same owner,
+#   - the quiet period is 1 minute.
+# Needs in the fork: Issues enabled in both forks, and the secret CORE_CHANGE_IMPACT_WRITE_TOKEN
+# (a token with Issues read and write on both forks).
 # The plugin repositories are public, so `check` reads them with the built-in token.
-# Secret: CORE_CHANGE_IMPACT_WRITE_TOKEN (create issues, push `dev`, dispatch events, used by
-# `report` and `promote`). It must be a fine-grained token that can push to `dev`
-# (it needs to bypass branch protection on `dev`, if enabled).
 
 on:
   push:
@@ -27,12 +18,12 @@ permissions:
   contents: read
 
 env:
-  QUIET_PERIOD_MINUTES: 30
+  QUIET_PERIOD_MINUTES: 1
 
 jobs:
   wait:
     # Manual runs are allowed only from `develop`: the checked commit is merged into `dev`.
-    if: github.repository == 'care-ecosystem/care_fe' && github.ref == 'refs/heads/develop'
+    if: github.repository == format('{0}/care_fe', github.repository_owner) && github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     # A new merge cancels the waiting run, which restarts the quiet period. Runs that
@@ -47,7 +38,7 @@ jobs:
 
   # Runs while `wait` sleeps, so an invalid configuration fails at once.
   config:
-    if: github.repository == 'care-ecosystem/care_fe' && github.ref == 'refs/heads/develop'
+    if: github.repository == format('{0}/care_fe', github.repository_owner) && github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     outputs:
       plugins: ${{ steps.c.outputs.plugins }}
@@ -60,6 +51,8 @@ jobs:
           sparse-checkout: .github/core-change-impact-config.json
           sparse-checkout-cone-mode: false
       - id: c
+        env:
+          OWNER: ${{ github.repository_owner }}
         run: |
           node --input-type=module - <<'JS'
           import fs from "node:fs";
@@ -67,13 +60,15 @@ jobs:
           const config = JSON.parse(fs.readFileSync(".github/core-change-impact-config.json", "utf8"));
           const plugins = config.plugins ?? [];
 
-          // Plugins must be unique repositories of the organisation. Each is checked on its default branch.
+          // Plugins must be unique repositories of the owner. Each is checked on its default branch.
+          const owner = process.env.OWNER;
           const valid =
+            /^[A-Za-z0-9-]+$/.test(owner) &&
             Array.isArray(plugins) &&
-            plugins.every((p) => typeof p === "string" && /^care-ecosystem\/[A-Za-z0-9._-]+$/.test(p)) &&
+            plugins.every((p) => typeof p === "string" && new RegExp(`^${owner}/[A-Za-z0-9._-]+$`).test(p)) &&
             new Set(plugins).size === plugins.length;
           if (!valid) {
-            console.log("::error::Invalid plugins in the configuration. Expected unique entries like care-ecosystem/<repository>.");
+            console.log(`::error::Invalid plugins in the configuration. Expected unique entries like ${owner}/<repository>.`);
             process.exit(1);
           }
 
@@ -201,15 +196,18 @@ jobs:
           const compare = `[compare](https://github.com/${CORE}/compare/dev...${SHA})`;
           const run = `[#${RUN_ID}](${RUN_URL})`;
 
-          // The findings are the error lines that the plugin script printed.
+          // The findings are the error lines that the plugin script printed. The job log has
+          // colour codes, so `gh` must be told to print it, and the codes are removed here.
           const findingsOf = (job) => {
             let log = "";
             try {
-              log = gh(["api", `repos/${CORE}/actions/jobs/${job.id}/logs`], ACTIONS_TOKEN);
-            } catch {
+              log = gh(["api", `repos/${CORE}/actions/jobs/${job.id}/logs`, "--allow-escape-sequences"], ACTIONS_TOKEN);
+            } catch (e) {
+              console.log(`::warning::Could not read the log of ${job.name}: ${String(e.stderr || e.message).trim()}`);
               return [{ check: "Script", problem: "The details could not be read. See the run." }];
             }
             return log
+              .replace(/\x1b\[[0-9;]*m/g, "")
               .split("\n")
               .map((line) => line.match(/##\[error\](.*)$/)?.[1]?.trim())
               .filter((text) => text && !text.startsWith("Process completed with exit code"))
@@ -224,7 +222,8 @@ jobs:
             gh(["label", "create", LABEL, "-R", repo, "--force"]);
             const open = gh(["issue", "list", "-R", repo, "-l", LABEL, "--state", "open", "--json", "number", "-q", ".[0].number // empty"]);
             if (open) {
-              gh(["issue", "edit", open, "-R", repo, "--title", title, "--body", body]);
+              // The REST API needs only the issues permission of the token.
+              gh(["api", "-X", "PATCH", `repos/${repo}/issues/${open}`, "-f", `title=${title}`, "-f", `body=${body}`]);
               return open;
             }
             const url = gh(["issue", "create", "-R", repo, "-l", LABEL, "--title", title, "--body", body]);
@@ -379,7 +378,9 @@ jobs:
           for repo in $CORE $plugin_repos; do
             numbers=$(gh issue list -R "$repo" -l core-change-impact --state open --json number -q '.[].number')
             for n in $numbers; do
-              gh issue close "$n" -R "$repo" -c "Checks passed on $SHA." >/dev/null
+              # The REST API needs only the issues permission of the token.
+              gh api -X POST "repos/$repo/issues/$n/comments" -f body="Checks passed on $SHA." >/dev/null
+              gh api -X PATCH "repos/$repo/issues/$n" -f state=closed -f state_reason=completed >/dev/null
             done
           done
 
