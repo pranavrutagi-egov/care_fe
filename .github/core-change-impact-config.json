@@ -1,5 +1,5 @@
 {
-  "plugins": ["pranavrutagi-egov/care_dvdms_fe"],
+  "plugins": ["pranavrutagi-egov/care_dvdms_fe", "pranavrutagi-egov/care_radiology_fe"],
   "create_issues": true,
   "auto_merge_dev": false,
   "notify_plugins": false
